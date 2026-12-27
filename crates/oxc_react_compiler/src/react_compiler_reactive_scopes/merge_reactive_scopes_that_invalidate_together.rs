@@ -20,9 +20,9 @@ use oxc_index::IndexVec;
 use crate::{
     diagnostics,
     react_compiler_hir::{
-        DeclarationId, DependencyPathEntry, EvaluationOrder, InstructionKind, InstructionValue,
-        Place, ReactiveBlock, ReactiveFunction, ReactiveScopeBlock, ReactiveScopeDependency,
-        ReactiveStatement, ReactiveValue, ScopeId, Type,
+        DeclarationId, DependencyBaseGuard, DependencyPathEntry, EvaluationOrder, InstructionKind,
+        InstructionValue, Place, ReactiveBlock, ReactiveFunction, ReactiveScopeBlock,
+        ReactiveScopeDependency, ReactiveStatement, ReactiveValue, ScopeId, Type,
         environment::Environment,
         object_shape::{
             BUILT_IN_ARRAY_ID, BUILT_IN_FUNCTION_ID, BUILT_IN_JSX_ID, BUILT_IN_OBJECT_ID,
@@ -602,6 +602,7 @@ fn inherit_dependencies<'a>(
                     dependency.path.insert(
                         0,
                         DependencyPathEntry {
+                            base_guard: DependencyBaseGuard::default(),
                             property: *property,
                             computed: *computed,
                             optional: false,

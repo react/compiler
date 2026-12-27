@@ -9,16 +9,17 @@ import { createHookWrapper } from "shared-runtime";
 * loads are hoistable.
 */
 function useMakeCallback(t0) {
-	const $ = _c(3);
+	const $ = _c(4);
 	const { obj, setState } = t0;
 	let t1;
-	if ($[0] !== obj.value || $[1] !== setState) {
+	if ($[0] !== obj?.value || $[1] !== (obj == null) || $[2] !== setState) {
 		t1 = () => setState(obj.value);
-		$[0] = obj.value;
-		$[1] = setState;
-		$[2] = t1;
+		$[0] = obj?.value;
+		$[1] = obj == null;
+		$[2] = setState;
+		$[3] = t1;
 	} else {
-		t1 = $[2];
+		t1 = $[3];
 	}
 	return t1;
 }

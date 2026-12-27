@@ -25,10 +25,11 @@ use crate::{
     diagnostics,
     options::PluginOptions,
     react_compiler_hir::{
-        ArrayElement, ArrayPattern, BlockId, DeclarationId, FunctionExpressionType, FunctionId,
-        IdentifierId, InstructionKind, InstructionValue, JsxAttribute, JsxTag, ObjectPattern,
-        ObjectPropertyKey, ObjectPropertyOrSpread, ObjectPropertyType, ParamPattern, Pattern,
-        Place, PlaceOrSpread, PrimitiveValue, PropertyLiteral, ScopeId, TypeCast,
+        ArrayElement, ArrayPattern, BlockId, DeclarationId, DependencyPathEntry,
+        FunctionExpressionType, FunctionId, IdentifierId, InstructionKind, InstructionValue,
+        JsxAttribute, JsxTag, ObjectPattern, ObjectPropertyKey, ObjectPropertyOrSpread,
+        ObjectPropertyType, ParamPattern, Pattern, Place, PlaceOrSpread, PrimitiveValue,
+        PropertyLiteral, ReactiveScopeDependency, ScopeId, TypeCast,
         environment::{Environment, OutputMode},
         reactive::{
             PrunedReactiveScopeBlock, ReactiveBlock, ReactiveFunction, ReactiveInstruction,
@@ -1341,6 +1342,81 @@ fn ox_codegen_block_statement<'a: 'ir, 'ir>(
 // Reactive scope codegen (memoization) (oxc)
 // =============================================================================
 
+/// A value that a scope's cache guard compares.
+#[derive(Clone, Copy)]
+enum DependencyRead {
+    /// The dependency at `dep_idx`.
+    Value { dep_idx: usize },
+    /// Whether the first `base_len` path entries of the dependency at `dep_idx` are nullish.
+    IsNullish { dep_idx: usize, base_len: usize },
+}
+
+impl DependencyRead {
+    fn dep_idx(self) -> usize {
+        match self {
+            Self::Value { dep_idx } | Self::IsNullish { dep_idx, .. } => dep_idx,
+        }
+    }
+}
+
+/// Expand dependencies into the values to compare, checking each shared base only once.
+fn collect_dependency_reads(
+    dependencies: &[ReactiveScopeDependency],
+    dep_indices: &[usize],
+) -> SmallVec<[DependencyRead; 8]> {
+    let mut reads: SmallVec<[DependencyRead; 8]> = SmallVec::new();
+    for &dep_idx in dep_indices {
+        let dep = &dependencies[dep_idx];
+        reads.push(DependencyRead::Value { dep_idx });
+        for (base_len, entry) in dep.path.iter().enumerate() {
+            if !entry.base_guard.compare_nullish {
+                continue;
+            }
+            let is_compared = reads.iter().any(|read| match *read {
+                DependencyRead::Value { .. } => false,
+                DependencyRead::IsNullish { dep_idx: other_idx, base_len: other_len } => {
+                    let other = &dependencies[other_idx];
+                    other_len == base_len
+                        && other.identifier == dep.identifier
+                        && other
+                            .path
+                            .iter()
+                            .zip(&dep.path)
+                            .take(base_len)
+                            .all(|(a, b)| a.property == b.property)
+                }
+            });
+            if !is_compared {
+                reads.push(DependencyRead::IsNullish { dep_idx, base_len });
+            }
+        }
+    }
+    reads
+}
+
+fn ox_codegen_dependency_read<'a>(
+    cx: &OxcContext<'a, '_, '_>,
+    scope_id: ScopeId,
+    read: DependencyRead,
+) -> Result<oxc::Expression<'a>, OxcDiagnostic> {
+    let dep = &cx.env.scopes[scope_id].dependencies[read.dep_idx()];
+    match read {
+        DependencyRead::Value { .. } => {
+            ox_codegen_dependency(cx, dep.identifier, &dep.path, dep.span)
+        }
+        DependencyRead::IsNullish { base_len, .. } => {
+            let base = ox_codegen_dependency(cx, dep.identifier, &dep.path[..base_len], dep.span)?;
+            Ok(oxc_ast::ast::Expression::new_binary_expression(
+                SPAN,
+                base,
+                oxc::BinaryOperator::Equality,
+                oxc_ast::ast::Expression::new_null_literal(SPAN, &cx.ast),
+                &cx.ast,
+            ))
+        }
+    }
+}
+
 fn ox_codegen_reactive_scope<'a: 'ir, 'ir>(
     cx: &mut OxcContext<'a, 'ir, '_>,
     statements: &mut oxc_allocator::Vec<'a, oxc::Statement<'a>>,
@@ -1384,13 +1460,13 @@ fn ox_codegen_reactive_scope<'a: 'ir, 'ir>(
     let mut cache_loads: SmallVec<[(&'a str, u32); 8]> = SmallVec::new();
     let mut change_exprs: SmallVec<[oxc::Expression<'a>; 8]> = SmallVec::new();
 
-    for dep_idx in dep_indices {
+    let dep_reads = collect_dependency_reads(&cx.env.scopes[scope_id].dependencies, &dep_indices);
+    for read in dep_reads {
         let index = cx.alloc_cache_index();
         let dep_decl_id = cx.env.identifiers
-            [cx.env.scopes[scope_id].dependencies[dep_idx].identifier]
+            [cx.env.scopes[scope_id].dependencies[read.dep_idx()].identifier]
             .declaration_id;
-        let mut dep_expr =
-            ox_codegen_dependency(cx, &cx.env.scopes[scope_id].dependencies[dep_idx])?;
+        let mut dep_expr = ox_codegen_dependency_read(cx, scope_id, read)?;
         // The scope reassigns the dependency, so read it once before the scope runs:
         // storing it afterwards would key the cache on the scope's output instead.
         let dep_value = if reassigned_declarations.contains(&dep_decl_id) {
@@ -1417,7 +1493,7 @@ fn ox_codegen_reactive_scope<'a: 'ir, 'ir>(
             dep_expr = oxc_ast::ast::Expression::new_identifier(SPAN, name, &cx.ast);
             oxc_ast::ast::Expression::new_identifier(SPAN, name, &cx.ast)
         } else {
-            ox_codegen_dependency(cx, &cx.env.scopes[scope_id].dependencies[dep_idx])?
+            ox_codegen_dependency_read(cx, scope_id, read)?
         };
         let comparison = oxc_ast::ast::Expression::new_binary_expression(
             SPAN,
@@ -3429,20 +3505,24 @@ fn ox_codegen_object_property_key<'a>(
 
 fn ox_codegen_dependency<'a>(
     cx: &OxcContext<'a, '_, '_>,
-    dep: &crate::react_compiler_hir::ReactiveScopeDependency,
+    identifier: IdentifierId,
+    path: &[DependencyPathEntry],
+    dep_span: Option<Span>,
 ) -> Result<oxc::Expression<'a>, OxcDiagnostic> {
-    let name = ox_identifier_name(cx, dep.identifier)?;
-    let span = dep.span.unwrap_or_default();
+    let is_optional =
+        |entry: &DependencyPathEntry| entry.optional || entry.base_guard.read_optionally;
+    let name = ox_identifier_name(cx, identifier)?;
+    let span = dep_span.unwrap_or_default();
     let mut object =
         oxc_ast::ast::Expression::new_identifier(span, ox_str(&cx.ast, &name), &cx.ast);
-    if !dep.path.is_empty() {
-        let has_optional = dep.path.iter().any(|p| p.optional);
+    if !path.is_empty() {
+        let has_optional = path.iter().any(is_optional);
         // Build every member as a plain member expression carrying its own optional
         // flag. In oxc, an optional chain like `a.b?.c.d?.e` is a single
         // `ChainExpression` wrapping the outermost member, with inner members being
         // plain members whose `optional` flags are preserved. Wrapping each step in
         // its own `ChainExpression` would force spurious parens such as `(((a.b)?.c).d)?.e`.
-        for path_entry in &dep.path {
+        for path_entry in path {
             let member = ox_property_member(
                 cx,
                 object,
@@ -3459,7 +3539,7 @@ fn ox_codegen_dependency<'a>(
                             span,
                             m.object,
                             m.property,
-                            path_entry.optional,
+                            is_optional(path_entry),
                             &cx.ast,
                         ),
                     )
@@ -3471,7 +3551,7 @@ fn ox_codegen_dependency<'a>(
                             span,
                             m.object,
                             m.expression,
-                            path_entry.optional,
+                            is_optional(path_entry),
                             &cx.ast,
                         ),
                     )

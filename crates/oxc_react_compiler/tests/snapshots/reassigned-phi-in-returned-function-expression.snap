@@ -4,10 +4,10 @@ input_file: crates/oxc_react_compiler/fixtures/reassigned-phi-in-returned-functi
 ---
 import { c as _c } from "react/compiler-runtime";
 function Component(props, ...t0) {
-	const $ = _c(4);
+	const $ = _c(5);
 	const args = t0;
 	let t1;
-	if ($[0] !== args[0] || $[1] !== args.length || $[2] !== props) {
+	if ($[0] !== args?.[0] || $[1] !== (args == null) || $[2] !== args?.length || $[3] !== props) {
 		t1 = () => {
 			let str;
 			if (args.length) {
@@ -17,12 +17,13 @@ function Component(props, ...t0) {
 			}
 			global.log(str);
 		};
-		$[0] = args[0];
-		$[1] = args.length;
-		$[2] = props;
-		$[3] = t1;
+		$[0] = args?.[0];
+		$[1] = args == null;
+		$[2] = args?.length;
+		$[3] = props;
+		$[4] = t1;
 	} else {
-		t1 = $[3];
+		t1 = $[4];
 	}
 	return t1;
 }
