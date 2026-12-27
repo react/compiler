@@ -6100,9 +6100,15 @@ fn lower_statement<'a>(
                     Some(init) => {
                         let expr = init.to_expression();
                         let init_span = Some(expr.span());
-                                                builder.record_error(
-                            diagnostics::todo_build_hir_lower_statement_handle_non_variable_initialization_statement(span),
-                        )?;
+                        // Unlike the TS implementation, Oxc lowers expression
+                        // initializers such as `for (i = 0; ...)`. Oxlint opts into
+                        // reporting the upstream Todo while continuing to analyze the
+                        // loop.
+                        if builder.environment().config.report_upstream_syntax_todos {
+                            builder.record_error(
+                                diagnostics::todo_build_hir_lower_statement_handle_non_variable_initialization_statement(span),
+                            )?;
+                        }
                         lower_expression_to_temporary(builder, expr)?;
                         init_span
                     }

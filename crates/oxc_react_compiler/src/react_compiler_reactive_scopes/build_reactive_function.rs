@@ -1037,6 +1037,26 @@ impl<'a, 'b, 'h> Driver<'a, 'b, 'h> {
                 // TS: visitValueBlock(init.fallthrough, span) — does NOT propagate fallthrough
                 let init = self.visit_value_block_terminal(&terminal)?;
                 let init_fallthrough = init.fallthrough;
+
+                // Unlike the TS implementation, accept a value terminal whose result is
+                // discarded. Lowering does not store an unused temporary, so the
+                // fallthrough of e.g. `for (i = 0, j = n; ...; i++, j--)` is an empty
+                // block that jumps straight on; upstream throws the "Unexpected empty
+                // block with `goto` terminal" invariant there. The terminal's own value
+                // is the value of the block.
+                let fallthrough_block = self.cx.block(init_fallthrough);
+                if fallthrough_block.instructions.is_empty()
+                    && matches!(fallthrough_block.terminal, Terminal::Goto { .. })
+                {
+                    let result = ValueBlockResult {
+                        block: init_fallthrough,
+                        place: init.place,
+                        value: init.value,
+                        id: init.id,
+                    };
+                    return Ok(self.wrap_with_sequence(&instructions, result));
+                }
+
                 let init_instr = ReactiveInstruction {
                     id: init.id,
                     lvalue: Some(init.place),
