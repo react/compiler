@@ -11,14 +11,15 @@ import { useCallback } from "react";
 //  x_new != x_prev does NOT imply x.y.z_new != x.y.z_prev
 //  x.y.z_new != x.y.z_prev does imply x_new != x_prev
 function useHook(x) {
-	const $ = _c(2);
+	const $ = _c(3);
 	let t0;
-	if ($[0] !== x.y.z) {
+	if ($[0] !== x?.y?.z || $[1] !== (x?.y == null)) {
 		t0 = () => [x.y.z];
-		$[0] = x.y.z;
-		$[1] = t0;
+		$[0] = x?.y?.z;
+		$[1] = x?.y == null;
+		$[2] = t0;
 	} else {
-		t0 = $[1];
+		t0 = $[2];
 	}
 	return t0;
 }

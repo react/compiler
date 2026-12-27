@@ -23,11 +23,11 @@ use oxc_span::Span;
 
 use crate::{
     react_compiler_hir::{
-        BasicBlock, BlockId, DeclarationId, DependencyPathEntry, EvaluationOrder, FunctionId,
-        GotoVariant, HirFunction, IdentifierId, Instruction, InstructionId, InstructionKind,
-        InstructionValue, ManualMemoDependencyRoot, MutableRange, ParamPattern, Place,
-        PlaceOrSpread, PropertyLiteral, ReactFunctionType, ReactiveScopeDeclaration,
-        ReactiveScopeDependency, ScopeId, Terminal, Type,
+        BasicBlock, BlockId, DeclarationId, DependencyBaseGuard, DependencyPathEntry,
+        EvaluationOrder, FunctionId, GotoVariant, HirFunction, IdentifierId, Instruction,
+        InstructionId, InstructionKind, InstructionValue, ManualMemoDependencyRoot, MutableRange,
+        ParamPattern, Place, PlaceOrSpread, PropertyLiteral, ReactFunctionType,
+        ReactiveScopeDeclaration, ReactiveScopeDependency, ScopeId, Terminal, Type,
         environment::Environment,
         is_ref_value_type, is_use_ref_type,
         visitors::{self, ScopeBlockInfo, ScopeBlockTraversal},
@@ -57,8 +57,25 @@ pub fn propagate_scope_dependencies_hir<'a>(func: &mut HirFunction<'a>, env: &mu
         hoistable_objects,
     } = collect_optional_chain_sidemap(func, env);
 
-    let (working, registry) =
-        collect_hoistable_and_propagate(func, env, &temporaries, &hoistable_objects);
+    let hoistables = collect_hoistable_and_propagate(
+        func,
+        env,
+        &temporaries,
+        &hoistable_objects,
+        InvocationEvidence::Assumed,
+    );
+    // Unlike the TS implementation, a dependency that is only hoistable because a closure is
+    // assumed to be invoked is guarded against nullish objects. The closure may never run, so
+    // reading its properties during render must not throw.
+    let proven_hoistables = hoistables.relies_on_assumption.then(|| {
+        collect_hoistable_and_propagate(
+            func,
+            env,
+            &temporaries,
+            &hoistable_objects,
+            InvocationEvidence::Proven,
+        )
+    });
     let mut scope_to_block_idx: FxHashMap<ScopeId, usize> = FxHashMap::default();
     for (_block_id, block) in &func.body.blocks {
         if let Terminal::Scope { scope, block: inner_block, .. } = &block.terminal
@@ -81,7 +98,6 @@ pub fn propagate_scope_dependencies_hir<'a>(func: &mut HirFunction<'a>, env: &mu
 
     // Derive the minimal set of hoistable dependencies for each scope.
     let mut filtered_hoistables: Vec<&ReactiveScopeDependency<'a>> = Vec::new();
-    let mut dep_roots_small: SmallVec<[IdentifierId; 8]> = SmallVec::new();
     for (scope_id, deps) in &scope_deps {
         if deps.is_empty() {
             continue;
@@ -90,40 +106,7 @@ pub fn propagate_scope_dependencies_hir<'a>(func: &mut HirFunction<'a>, env: &mu
         let inner_idx = *scope_to_block_idx
             .get(scope_id)
             .expect("[PropagateScopeDependencies] Scope not found in tracked blocks");
-        let hoistables_bitset = &working[inner_idx];
-
-        // Filter hoistables to only roots referenced by `deps` without cloning full paths.
-        filtered_hoistables.clear();
-        if deps.len() <= 16 {
-            dep_roots_small.clear();
-            for dep in deps {
-                if !dep_roots_small.contains(&dep.identifier) {
-                    dep_roots_small.push(dep.identifier);
-                }
-            }
-            for &root_id in &dep_roots_small {
-                if let Some(root_nodes) = registry.nodes_by_root.get(&root_id) {
-                    for &node_idx in root_nodes {
-                        if hoistables_bitset.contains(node_idx) {
-                            filtered_hoistables.push(&registry.nodes[node_idx].full_path);
-                        }
-                    }
-                }
-            }
-        } else {
-            let mut dep_roots_set: FxHashSet<IdentifierId> = FxHashSet::default();
-            for dep in deps {
-                if dep_roots_set.insert(dep.identifier)
-                    && let Some(root_nodes) = registry.nodes_by_root.get(&dep.identifier)
-                {
-                    for &node_idx in root_nodes {
-                        if hoistables_bitset.contains(node_idx) {
-                            filtered_hoistables.push(&registry.nodes[node_idx].full_path);
-                        }
-                    }
-                }
-            }
-        }
+        hoistables.for_dependencies(inner_idx, deps, &mut filtered_hoistables);
 
         // Step 2: Calculate hoistable dependencies using the tree.
         let mut tree = ReactiveScopeDependencyTreeHIR::new(filtered_hoistables.iter().copied());
@@ -132,7 +115,15 @@ pub fn propagate_scope_dependencies_hir<'a>(func: &mut HirFunction<'a>, env: &mu
         }
 
         // Step 3: Reduce dependencies to a minimal set with O(D) dedup.
-        let candidates = tree.derive_minimal_dependencies(env.allocator);
+        let mut candidates = tree.derive_minimal_dependencies(env.allocator);
+        if let Some(proven_hoistables) = &proven_hoistables {
+            proven_hoistables.for_dependencies(inner_idx, deps, &mut filtered_hoistables);
+            let proven_tree =
+                ReactiveScopeDependencyTreeHIR::new(filtered_hoistables.iter().copied());
+            for candidate in &mut candidates {
+                proven_tree.guard_assumed_bases(candidate, deps);
+            }
+        }
         let scope = &mut env.scopes[*scope_id];
         if scope.dependencies.len() + candidates.len() <= 8 {
             for candidate_dep in candidates {
@@ -423,6 +414,7 @@ fn get_property<'a>(
     if let Some(resolved) = resolved {
         let mut path = resolved.path.clone_in(alloc);
         path.push(DependencyPathEntry {
+            base_guard: DependencyBaseGuard::default(),
             property: access.property,
             computed: access.computed,
             optional: access.optional,
@@ -440,6 +432,7 @@ fn get_property<'a>(
             reactive: object.reactive,
             path: ArenaVec::from_array_in(
                 [DependencyPathEntry {
+                    base_guard: DependencyBaseGuard::default(),
                     property: access.property,
                     computed: access.computed,
                     optional: access.optional,
@@ -655,6 +648,7 @@ fn traverse_optional_block<'a>(
                         span,
                     } if object.identifier == prev_instr.lvalue.identifier => {
                         path.push(DependencyPathEntry {
+                            base_guard: DependencyBaseGuard::default(),
                             property: *property,
                             computed: *computed,
                             optional: false,
@@ -766,6 +760,7 @@ fn traverse_optional_block<'a>(
         path: {
             let mut p = base_object.path;
             p.push(DependencyPathEntry {
+                base_guard: DependencyBaseGuard::default(),
                 property: match_result.property,
                 computed: match_result.computed,
                 optional: is_optional,
@@ -993,6 +988,7 @@ fn reduce_maybe_optional_chains(
                 // If the base is known to be non-null (in the set), replace optional with non-optional
                 let next_entry = if entry.optional && nodes.contains(curr_node) {
                     DependencyPathEntry {
+                        base_guard: DependencyBaseGuard::default(),
                         property: entry.property,
                         computed: entry.computed,
                         optional: false,
@@ -1023,12 +1019,31 @@ fn reduce_maybe_optional_chains(
     any_changed
 }
 
+/// Which closures count as invoked when collecting the property reads they prove safe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InvocationEvidence {
+    /// Closures that are called unconditionally during render.
+    Proven,
+    /// Also closures that are passed to a hook or returned, which are likely to be invoked, but
+    /// possibly after render or never.
+    Assumed,
+}
+
+#[derive(Default)]
+struct InvokedFunctions {
+    functions: FxHashSet<FunctionId>,
+    /// Whether any function, at any nesting depth, is included without proof that it is called
+    /// during render.
+    relies_on_assumption: bool,
+}
+
 struct CollectHoistableContext<'a, 'e> {
     temporaries: &'e TemporariesMap<'a>,
     known_immutable_identifiers: &'e FxHashSet<IdentifierId>,
     hoistable_from_optionals: &'e FxHashMap<BlockId, ReactiveScopeDependency<'a>>,
     nested_fn_immutable_context: Option<&'e FxHashSet<IdentifierId>>,
     assumed_invoked_fns: &'e FxHashSet<FunctionId>,
+    evidence: InvocationEvidence,
 }
 
 fn is_immutable_at_instr(
@@ -1080,21 +1095,27 @@ fn get_maybe_non_null_in_instruction<'a>(
 }
 
 /// Corresponds to TS `getAssumedInvokedFunctions`.
-/// Returns the set of LoweredFunction FunctionIds that are assumed to be invoked.
+/// Returns the set of LoweredFunction FunctionIds that are invoked according to `evidence`.
 /// The `temporaries` map is shared across recursive calls (matching TS behavior where
 /// the same Map is passed to recursive invocations for inner functions).
-fn get_assumed_invoked_functions(func: &HirFunction, env: &Environment) -> FxHashSet<FunctionId> {
+fn get_assumed_invoked_functions(
+    func: &HirFunction,
+    env: &Environment,
+    evidence: InvocationEvidence,
+) -> InvokedFunctions {
     let mut temporaries: FxHashMap<IdentifierId, (FunctionId, FxHashSet<FunctionId>)> =
         FxHashMap::default();
-    get_assumed_invoked_functions_impl(func, env, &mut temporaries)
+    get_assumed_invoked_functions_impl(func, env, &mut temporaries, evidence)
 }
 
 fn get_assumed_invoked_functions_impl(
     func: &HirFunction,
     env: &Environment,
     temporaries: &mut FxHashMap<IdentifierId, (FunctionId, FxHashSet<FunctionId>)>,
-) -> FxHashSet<FunctionId> {
+    evidence: InvocationEvidence,
+) -> InvokedFunctions {
     let mut hoistable: FxHashSet<FunctionId> = FxHashSet::default();
+    let mut relies_on_assumption = false;
 
     let mut has_call_expression = false;
     // Step 1: Collect identifier to function expression mappings
@@ -1125,7 +1146,7 @@ fn get_assumed_invoked_functions_impl(
     }
 
     if temporaries.is_empty() {
-        return hoistable;
+        return InvokedFunctions::default();
     }
 
     // Unlike the TS implementation, a call inside a conditional or a loop does
@@ -1161,12 +1182,13 @@ fn get_assumed_invoked_functions_impl(
                     if let Some(entry) = temporaries.get(&callee.identifier) {
                         // Direct calls
                         hoistable.insert(entry.0);
-                    } else if maybe_hook.is_some() {
+                    } else if maybe_hook.is_some() && evidence == InvocationEvidence::Assumed {
                         // Assume arguments to all hooks are safe to invoke
                         for arg in args {
                             if let PlaceOrSpread::Place(p) = arg
                                 && let Some(entry) = temporaries.get(&p.identifier)
                             {
+                                relies_on_assumption = true;
                                 hoistable.insert(entry.0);
                             }
                         }
@@ -1180,9 +1202,10 @@ fn get_assumed_invoked_functions_impl(
                     // TS passes the shared temporaries map to the recursive call
                     let inner_func = &env.functions[lowered_func.func];
                     let lambdas_called =
-                        get_assumed_invoked_functions_impl(inner_func, env, temporaries);
+                        get_assumed_invoked_functions_impl(inner_func, env, temporaries, evidence);
+                    relies_on_assumption |= lambdas_called.relies_on_assumption;
                     if let Some(entry) = temporaries.get_mut(&instr.lvalue.identifier) {
-                        for called in lambdas_called {
+                        for called in lambdas_called.functions {
                             entry.1.insert(called);
                         }
                     }
@@ -1192,9 +1215,11 @@ fn get_assumed_invoked_functions_impl(
         }
 
         // Assume directly returned functions are safe to call
-        if let Terminal::Return { value, .. } = &block.terminal
+        if evidence == InvocationEvidence::Assumed
+            && let Terminal::Return { value, .. } = &block.terminal
             && let Some(entry) = temporaries.get(&value.identifier)
         {
+            relies_on_assumption = true;
             hoistable.insert(entry.0);
         }
     }
@@ -1223,7 +1248,7 @@ fn get_assumed_invoked_functions_impl(
         }
     }
 
-    hoistable
+    InvokedFunctions { functions: hoistable, relies_on_assumption }
 }
 
 fn collect_non_nulls_in_blocks<'a>(
@@ -1309,13 +1334,14 @@ fn collect_non_nulls_in_blocks<'a>(
                         .map(|place| place.identifier)
                         .collect()
                 };
-                let inner_assumed = get_assumed_invoked_functions(inner_func, env);
+                let inner_assumed = get_assumed_invoked_functions(inner_func, env, ctx.evidence);
                 let inner_ctx = CollectHoistableContext {
                     temporaries: ctx.temporaries,
                     known_immutable_identifiers: &FxHashSet::default(),
                     hoistable_from_optionals: ctx.hoistable_from_optionals,
                     nested_fn_immutable_context: Some(&nested_fn_immutable_context),
-                    assumed_invoked_fns: &inner_assumed,
+                    assumed_invoked_fns: &inner_assumed.functions,
+                    evidence: ctx.evidence,
                 };
                 let inner_nodes =
                     collect_non_nulls_in_blocks(inner_func, env, &inner_ctx, registry);
@@ -1486,14 +1512,62 @@ fn propagate_non_null(
     working
 }
 
+struct Hoistables<'a> {
+    /// Non-null property paths per block, as indices into `registry`.
+    working: Vec<DenseBitSet>,
+    registry: PropertyPathRegistry<'a>,
+    /// Whether some paths come from closures that are only assumed to be invoked.
+    relies_on_assumption: bool,
+}
+
+impl<'a> Hoistables<'a> {
+    /// Collect the paths that are non-null in a block into `filtered`, keeping only those with
+    /// a root referenced by `deps`, without cloning full paths.
+    fn for_dependencies<'h>(
+        &'h self,
+        block_idx: usize,
+        deps: &[ReactiveScopeDependency<'a>],
+        filtered: &mut Vec<&'h ReactiveScopeDependency<'a>>,
+    ) {
+        filtered.clear();
+        let hoistables_bitset = &self.working[block_idx];
+        let mut push_root = |root_id: IdentifierId| {
+            if let Some(root_nodes) = self.registry.nodes_by_root.get(&root_id) {
+                for &node_idx in root_nodes {
+                    if hoistables_bitset.contains(node_idx) {
+                        filtered.push(&self.registry.nodes[node_idx].full_path);
+                    }
+                }
+            }
+        };
+        if deps.len() <= 16 {
+            let mut dep_roots_small: SmallVec<[IdentifierId; 8]> = SmallVec::new();
+            for dep in deps {
+                if !dep_roots_small.contains(&dep.identifier) {
+                    dep_roots_small.push(dep.identifier);
+                    push_root(dep.identifier);
+                }
+            }
+        } else {
+            let mut dep_roots_set: FxHashSet<IdentifierId> = FxHashSet::default();
+            for dep in deps {
+                if dep_roots_set.insert(dep.identifier) {
+                    push_root(dep.identifier);
+                }
+            }
+        }
+    }
+}
+
 fn collect_hoistable_and_propagate<'a>(
     func: &HirFunction<'a>,
     env: &Environment<'a>,
     temporaries: &TemporariesMap<'a>,
     hoistable_from_optionals: &FxHashMap<BlockId, ReactiveScopeDependency<'a>>,
-) -> (Vec<DenseBitSet>, PropertyPathRegistry<'a>) {
+    evidence: InvocationEvidence,
+) -> Hoistables<'a> {
     let mut registry = PropertyPathRegistry::new(env.allocator);
-    let assumed_invoked_fns = get_assumed_invoked_functions(func, env);
+    let assumed_invoked_fns = get_assumed_invoked_functions(func, env, evidence);
     let known_immutable_identifiers: FxHashSet<IdentifierId> = if func.fn_type
         == ReactFunctionType::Component
         || func.fn_type == ReactFunctionType::Hook
@@ -1514,13 +1588,14 @@ fn collect_hoistable_and_propagate<'a>(
         known_immutable_identifiers: &known_immutable_identifiers,
         hoistable_from_optionals,
         nested_fn_immutable_context: None,
-        assumed_invoked_fns: &assumed_invoked_fns,
+        assumed_invoked_fns: &assumed_invoked_fns.functions,
+        evidence,
     };
 
     let nodes = collect_non_nulls_in_blocks(func, env, &ctx, &mut registry);
     let working = propagate_non_null(func, nodes, &mut registry);
 
-    (working, registry)
+    Hoistables { working, registry, relies_on_assumption: assumed_invoked_fns.relies_on_assumption }
 }
 
 // =============================================================================
@@ -1708,6 +1783,46 @@ impl<'a> ReactiveScopeDependencyTreeHIR<'a> {
             merge_access(dep_cursor.access_type, PropertyAccessType::OptionalDependency);
     }
 
+    /// Guard the entries of `dep` whose base is not known to be non-null in this tree.
+    ///
+    /// `x.id` is read as `x?.id`, which is `undefined` both for a nullish `x` and for `{}`. A
+    /// closure created for one must not be reused for the other: it throws only for the nullish
+    /// `x`. So the guard also compares whether the last such base is nullish. An earlier `?.` in
+    /// the source short-circuits instead of throwing, so its base has to be compared as well.
+    fn guard_assumed_bases(
+        &self,
+        dep: &mut ReactiveScopeDependency<'a>,
+        source_deps: &[ReactiveScopeDependency<'a>],
+    ) {
+        let mut hoistable = self.hoistable_roots.get(&dep.identifier).map(|(node, _)| node);
+        let mut last_assumed = None;
+        let mut proven_len = 0;
+        for (index, entry) in dep.path.iter_mut().enumerate() {
+            if hoistable.is_some_and(|node| node.access_type == HoistableAccessType::NonNull) {
+                proven_len = index + 1;
+            } else if !entry.optional {
+                entry.base_guard.read_optionally = true;
+                last_assumed = Some(index);
+            }
+            hoistable = hoistable
+                .and_then(|node| node.properties.get(&entry.property))
+                .map(|entry| &entry.node);
+        }
+        let Some(last_assumed) = last_assumed else { return };
+        for index in proven_len..last_assumed {
+            let is_optional_in_source = source_deps.iter().any(|source| {
+                source.identifier == dep.identifier
+                    && source.path.get(index).is_some_and(|entry| entry.optional)
+                    && source.path[..=index]
+                        .iter()
+                        .zip(&dep.path)
+                        .all(|(a, b)| a.property == b.property)
+            });
+            dep.path[index].base_guard.compare_nullish = is_optional_in_source;
+        }
+        dep.path[last_assumed].base_guard.compare_nullish = true;
+    }
+
     fn derive_minimal_dependencies(
         &self,
         alloc: &'a Allocator,
@@ -1756,6 +1871,7 @@ fn collect_minimal_deps_in_subtree<'a>(
             }
             let mut new_path = path.to_vec();
             new_path.push(DependencyPathEntry {
+                base_guard: DependencyBaseGuard::default(),
                 property: *child_name,
                 computed: child_entry.node.computed,
                 optional: is_optional_access(child_entry.node.access_type),

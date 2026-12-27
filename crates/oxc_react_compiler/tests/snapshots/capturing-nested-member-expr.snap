@@ -4,7 +4,7 @@ input_file: crates/oxc_react_compiler/fixtures/capturing-nested-member-expr.js
 ---
 import { c as _c } from "react/compiler-runtime";
 function component(a) {
-	const $ = _c(4);
+	const $ = _c(5);
 	let t0;
 	if ($[0] !== a) {
 		t0 = { a: { a } };
@@ -15,14 +15,15 @@ function component(a) {
 	}
 	const z = t0;
 	let t1;
-	if ($[2] !== z.a.a) {
+	if ($[2] !== z?.a?.a || $[3] !== (z?.a == null)) {
 		t1 = function() {
 			console.log(z.a.a);
 		};
-		$[2] = z.a.a;
-		$[3] = t1;
+		$[2] = z?.a?.a;
+		$[3] = z?.a == null;
+		$[4] = t1;
 	} else {
-		t1 = $[3];
+		t1 = $[4];
 	}
 	const x = t1;
 	return x;

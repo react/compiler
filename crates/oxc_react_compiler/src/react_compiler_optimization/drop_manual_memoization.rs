@@ -24,10 +24,10 @@ use oxc_span::Span;
 use crate::{
     diagnostics,
     react_compiler_hir::{
-        ArrayElement, DependencyPathEntry, Effect, EvaluationOrder, FunctionId, HirFunction,
-        IdentifierId, IdentifierName, Instruction, InstructionId, InstructionKind,
-        InstructionValue, ManualMemoDependency, ManualMemoDependencyRoot, NonLocalBinding, Place,
-        PlaceOrSpread, PropertyLiteral, Terminal, environment::Environment,
+        ArrayElement, DependencyBaseGuard, DependencyPathEntry, Effect, EvaluationOrder,
+        FunctionId, HirFunction, IdentifierId, IdentifierName, Instruction, InstructionId,
+        InstructionKind, InstructionValue, ManualMemoDependency, ManualMemoDependencyRoot,
+        NonLocalBinding, Place, PlaceOrSpread, PropertyLiteral, Terminal, environment::Environment,
     },
     react_compiler_lowering::{create_temporary_place, mark_instruction_ids},
 };
@@ -378,6 +378,7 @@ fn collect_maybe_memo_dependencies<'a>(
                 path: {
                     let mut path = object_dep.path.clone_in(env.allocator);
                     path.push(DependencyPathEntry {
+                        base_guard: DependencyBaseGuard::default(),
                         property: *property,
                         computed: *computed,
                         optional,

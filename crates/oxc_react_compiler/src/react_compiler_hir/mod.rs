@@ -1061,7 +1061,18 @@ pub struct DependencyPathEntry<'a> {
     pub property: PropertyLiteral<'a>,
     pub computed: bool,
     pub optional: bool,
+    pub base_guard: DependencyBaseGuard,
     pub span: Option<Span>,
+}
+
+/// How a cache guard treats the object that a dependency path entry is read from, when that
+/// object is only assumed to be non-null.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DependencyBaseGuard {
+    /// Read the entry with `?.`, even though the source reads it with `.`.
+    pub read_optionally: bool,
+    /// Also compare whether the object is nullish.
+    pub compare_nullish: bool,
 }
 
 // =============================================================================

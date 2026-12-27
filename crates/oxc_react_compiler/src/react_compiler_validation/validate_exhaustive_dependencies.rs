@@ -14,10 +14,10 @@ use oxc_str::Ident;
 use crate::{
     diagnostics::{self, ErrorCategory},
     react_compiler_hir::{
-        ArrayElement, BlockId, DependencyPathEntry, Effect, FunctionId, HirFunction, Identifier,
-        IdentifierId, IdentifierName, InstructionKind, InstructionValue, ManualMemoDependency,
-        ManualMemoDependencyRoot, NonLocalBinding, ParamPattern, Place, PlaceOrSpread,
-        PropertyLiteral, Terminal, Type, TypeId,
+        ArrayElement, BlockId, DependencyBaseGuard, DependencyPathEntry, Effect, FunctionId,
+        HirFunction, Identifier, IdentifierId, IdentifierName, InstructionKind, InstructionValue,
+        ManualMemoDependency, ManualMemoDependencyRoot, NonLocalBinding, ParamPattern, Place,
+        PlaceOrSpread, PropertyLiteral, Terminal, Type, TypeId,
         environment::Environment,
         environment_config::ExhaustiveEffectDepsMode,
         visitors::{
@@ -736,6 +736,7 @@ fn collect_dependencies<'a>(
                                 optionals.get(&object.identifier).copied().unwrap_or(false);
                             let mut new_path = path.clone();
                             new_path.push(DependencyPathEntry {
+                                base_guard: DependencyBaseGuard::default(),
                                 optional,
                                 property: *property,
                                 computed: *computed,
