@@ -1,0 +1,70 @@
+---
+source: crates/oxc_react_compiler/tests/snapshot.rs
+input_file: crates/oxc_react_compiler/fixtures/for-init-assignment-with-value-block.js
+---
+import { c as _c } from "react/compiler-runtime";
+function Component(props) {
+	const $ = _c(9);
+	let i;
+	const t1 = i;
+	let items;
+	if ($[0] !== t1 || $[1] !== props.count || $[2] !== props.reverse || $[3] !== props.start) {
+		items = [];
+		for (i = props.reverse ? props.count - 1 : props.start ?? 0; i >= 0 && i < props.count; props.reverse ? i-- : i++) {
+			items.push(i);
+		}
+		$[0] = t1;
+		$[1] = props.count;
+		$[2] = props.reverse;
+		$[3] = props.start;
+		$[4] = items;
+		$[5] = i;
+	} else {
+		items = $[4];
+		i = $[5];
+	}
+	let t0;
+	if ($[6] !== i || $[7] !== items) {
+		t0 = <div data-last={i}>{items}</div>;
+		$[6] = i;
+		$[7] = items;
+		$[8] = t0;
+	} else {
+		t0 = $[8];
+	}
+	return t0;
+}
+export const FIXTURE_ENTRYPOINT = {
+	fn: Component,
+	params: [{
+		count: 3,
+		reverse: false
+	}],
+	sequentialRenders: [
+		{
+			count: 3,
+			reverse: false
+		},
+		{
+			count: 3,
+			reverse: false
+		},
+		{
+			count: 3,
+			reverse: true
+		},
+		{
+			count: 4,
+			reverse: true
+		},
+		{
+			count: 4,
+			reverse: false,
+			start: 2
+		},
+		{
+			count: 0,
+			reverse: false
+		}
+	]
+};

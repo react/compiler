@@ -1,0 +1,57 @@
+---
+source: crates/oxc_react_compiler/tests/snapshot.rs
+input_file: crates/oxc_react_compiler/fixtures/for-init-sequence-expression.js
+---
+import { c as _c } from "react/compiler-runtime";
+function Component(props) {
+	const $ = _c(3);
+	let t0;
+	if ($[0] !== props.count || $[1] !== props.scale) {
+		let i;
+		let j;
+		const items = [];
+		for (i = 0, j = props.count; i < j; i++, j--) {
+			items.push(i + j * props.scale);
+		}
+		t0 = [
+			items,
+			i,
+			j
+		];
+		$[0] = props.count;
+		$[1] = props.scale;
+		$[2] = t0;
+	} else {
+		t0 = $[2];
+	}
+	return t0;
+}
+export const FIXTURE_ENTRYPOINT = {
+	fn: Component,
+	params: [{
+		count: 4,
+		scale: 2
+	}],
+	sequentialRenders: [
+		{
+			count: 4,
+			scale: 2
+		},
+		{
+			count: 4,
+			scale: 2
+		},
+		{
+			count: 5,
+			scale: 2
+		},
+		{
+			count: 5,
+			scale: 3
+		},
+		{
+			count: 0,
+			scale: 3
+		}
+	]
+};
