@@ -623,8 +623,26 @@ impl<'a, 'b> HirBuilder<'a, 'b> {
             return Ok((hir, instructions));
         }
 
-        let dropped_blocks =
-            reverse_postorder_blocks_in_place_taking_dropped(&mut hir, self.env.allocator);
+        let (dropped_blocks, emptied_instructions) =
+            reverse_postorder_blocks_in_place_taking_unreachable(&mut hir, self.env.allocator);
+
+        // Unlike the TS implementation, also check unreachable fallthroughs, which are
+        // kept but emptied. Code above may call a function declared there.
+        for instruction_id in emptied_instructions {
+            if let InstructionValue::FunctionExpression {
+                expr_type: FunctionExpressionType::FunctionDeclaration,
+                name_span,
+                span,
+                ..
+            } = &instructions[instruction_id.index()].value
+            {
+                self.env.record_error(
+                    diagnostics::todo_support_functions_unreachable_code_that_may_contain_hoisted_declarations(
+                        name_span.or(*span),
+                    ),
+                )?;
+            }
+        }
 
         // Check for unreachable blocks that contain FunctionExpression instructions.
         // These could contain hoisted declarations that we can't safely remove.
@@ -938,19 +956,20 @@ impl<'a, 'b> HirBuilder<'a, 'b> {
 /// moving `BasicBlock`s with zero clones and returning `true` if any unreachable
 /// block was dropped.
 pub fn reverse_postorder_blocks_in_place<'a>(hir: &mut HIR<'a>, alloc: &'a Allocator) -> bool {
-    !reverse_postorder_blocks_in_place_taking_dropped(hir, alloc).is_empty()
+    !reverse_postorder_blocks_in_place_taking_unreachable(hir, alloc).0.is_empty()
 }
 
 /// Like [`reverse_postorder_blocks_in_place`], returning any unreachable blocks
-/// that were removed so callers (such as `HirBuilder::build`) can inspect them.
-fn reverse_postorder_blocks_in_place_taking_dropped<'a>(
+/// that were removed, and the instructions of fallthroughs that were replaced with
+/// empty blocks, so callers (such as `HirBuilder::build`) can inspect them.
+fn reverse_postorder_blocks_in_place_taking_unreachable<'a>(
     hir: &mut HIR<'a>,
     alloc: &'a Allocator,
-) -> OrderedMap<BlockId, BasicBlock<'a>> {
+) -> (OrderedMap<BlockId, BasicBlock<'a>>, Vec<InstructionId>) {
     if hir.blocks.len() <= 1
         && hir.blocks.get(&hir.entry).is_some_and(|b| terminal_fallthrough(&b.terminal).is_none())
     {
-        return OrderedMap::default();
+        return (OrderedMap::default(), Vec::new());
     }
 
     let mut visited: FxHashSet<BlockId> = FxHashSet::default();
@@ -1018,17 +1037,19 @@ fn reverse_postorder_blocks_in_place_taking_dropped<'a>(
         && used.len() == hir.blocks.len()
         && postorder.iter().rev().zip(hir.blocks.keys()).all(|(a, b)| a == b)
     {
-        return OrderedMap::default();
+        return (OrderedMap::default(), Vec::new());
     }
 
     let mut old_blocks = std::mem::take(&mut hir.blocks);
     let mut blocks = OrderedMap::with_capacity(postorder.len());
+    let mut emptied_instructions = Vec::new();
     for block_id in postorder.into_iter().rev() {
         if used.contains(&block_id) {
             let block = old_blocks.swap_remove(&block_id).unwrap();
             blocks.insert(block_id, block);
         } else if used_fallthroughs.contains(&block_id) {
             let block = old_blocks.swap_remove(&block_id).unwrap();
+            emptied_instructions.extend(block.instructions);
             blocks.insert(
                 block_id,
                 BasicBlock {
@@ -1048,7 +1069,7 @@ fn reverse_postorder_blocks_in_place_taking_dropped<'a>(
     }
 
     hir.blocks = blocks;
-    old_blocks
+    (old_blocks, emptied_instructions)
 }
 
 /// Fused single-pass unreachable-terminal cleanup replacing the 3 separate
