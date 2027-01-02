@@ -286,6 +286,23 @@ impl<'a, 'b> HirBuilder<'a, 'b> {
         self.has_outer_lexical_reference = true;
     }
 
+    /// Unlike the TS implementation, keep a function in place when it uses an enum
+    /// or namespace of an enclosing function. HIR treats the name as a global, so
+    /// it is missing from the function's context, but outlining the function would
+    /// move it out of the declaration's scope.
+    fn note_opaque_declaration_reference(&mut self, declaration_scope: ScopeId) {
+        if declaration_scope == self.scope.program_scope()
+            || self.scope.ancestors(declaration_scope).any(|id| id == self.function_scope)
+        {
+            return;
+        }
+        self.note_outer_lexical_reference();
+        if self.is_scope_within_compiled_function(declaration_scope) {
+            // Siblings of the compiled function can't see its own declarations.
+            self.env.allow_outer_lexical_outlining = false;
+        }
+    }
+
     /// Whether this function depends on an enclosing lexical binding outside
     /// the compiled-function boundary.
     pub fn has_outer_lexical_reference(&self) -> bool {
@@ -807,19 +824,19 @@ impl<'a, 'b> HirBuilder<'a, 'b> {
         if self.scope.is_ambient_binding(symbol_id) {
             return Ok(VariableBinding::Global { name });
         }
+        let symbol_scope = self.scope.symbol_scope(symbol_id);
         // Treat type-only declarations as globals so the compiler doesn't try to
         // create or initialize HIR bindings for them. Inline enums are opaque
         // pass-through instructions, matching upstream's `UnsupportedNode`, so
         // their references also remain global from HIR's perspective.
-        if matches!(
-            self.scope.decl_kind(symbol_id),
-            DeclKind::TSTypeAliasDeclaration
-                | DeclKind::TSEnumDeclaration
-                | DeclKind::TSModuleDeclaration
-        ) {
-            return Ok(VariableBinding::Global { name });
+        match self.scope.decl_kind(symbol_id) {
+            DeclKind::TSTypeAliasDeclaration => return Ok(VariableBinding::Global { name }),
+            DeclKind::TSEnumDeclaration | DeclKind::TSModuleDeclaration => {
+                self.note_opaque_declaration_reference(symbol_scope);
+                return Ok(VariableBinding::Global { name });
+            }
+            _ => {}
         }
-        let symbol_scope = self.scope.symbol_scope(symbol_id);
         if symbol_scope == self.scope.program_scope() {
             // Module-level binding: check import info
             Ok(match self.scope.import_data_in(symbol_id, self.env.allocator) {
